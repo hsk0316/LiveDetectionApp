@@ -3,15 +3,16 @@ package com.example.objectdetectionapp
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
-import android.widget.Button
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -23,7 +24,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private lateinit var previewView: PreviewView
     private lateinit var overlay: OverlayView
-    private lateinit var imageCapture: ImageCapture
     private lateinit var yolo: YoloOrt
     private lateinit var labels: List<String>
 
@@ -32,6 +32,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     //  TTS 관련
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
+
+    //  실시간 처리 제어용
+    @Volatile
+    private var isProcessingFrame = false
+    private var lastSpokenLabels: String? = null
+    private var lastSpokenTime: Long = 0L
 
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
@@ -48,10 +54,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         previewView = findViewById(R.id.preview)
         overlay = findViewById(R.id.overlay)
-
-        findViewById<Button>(R.id.btnCapture).setOnClickListener {
-            takePictureAndDetect()
-        }
 
         // labels.txt & YOLO 초기화
         labels = assets.open("labels.txt").bufferedReader().readLines()
@@ -70,8 +72,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     //  TTS 초기화 콜백
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
-            // 모델 라벨이 영어라서 미국 영어로 설정
-            val res = tts?.setLanguage(Locale.US)
+            val res = tts?.setLanguage(Locale.KOREAN)  // 한국어 설정
             ttsReady = res == TextToSpeech.LANG_AVAILABLE || res == TextToSpeech.LANG_COUNTRY_AVAILABLE
         } else {
             ttsReady = false
@@ -100,17 +101,52 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
-            imageCapture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                .setTargetRotation(previewView.display.rotation)
+            //  실시간 분석용 ImageAnalysis
+            val imageAnalysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
+
+            imageAnalysis.setAnalyzer(cameraExecutor) { image ->
+                // 한 프레임 처리 중이면 다음 프레임은 건너뜀
+                if (isProcessingFrame) {
+                    image.close()
+                    return@setAnalyzer
+                }
+                isProcessingFrame = true
+
+                val bitmap = imageProxyToBitmapRGBA(image)
+                val rotation = image.imageInfo.rotationDegrees
+                image.close()
+
+                if (bitmap != null) {
+                    val rotated = rotateBitmapIfNeeded(bitmap, rotation)
+
+                    // YOLO 추론
+                    val detections = yolo.infer(rotated)
+
+                    runOnUiThread {
+                        // 화면에 그리기
+                        overlay.setDetections(
+                            detections = detections,
+                            srcWidth = rotated.width,
+                            srcHeight = rotated.height,
+                            labels = labels
+                        )
+                        //  TTS
+                        speakDetectionsRealtime(detections)
+                    }
+                }
+
+                isProcessingFrame = false
+            }
 
             val selector = CameraSelector.DEFAULT_BACK_CAMERA
 
             try {
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(
-                    this, selector, preview, imageCapture
+                    this, selector, preview, imageAnalysis
                 )
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -120,98 +156,45 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun takePictureAndDetect() {
-        if (!::imageCapture.isInitialized) return
-
-        imageCapture.takePicture(
-            cameraExecutor,
-            object : ImageCapture.OnImageCapturedCallback() {
-
-                override fun onCaptureSuccess(image: ImageProxy) {
-                    val bitmap = imageProxyToBitmap(image)
-                    image.close()
-
-                    if (bitmap != null) {
-                        runDetections(bitmap)
-                    } else {
-                        runOnUiThread {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "이미지 변환 실패",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    exception.printStackTrace()
-                    runOnUiThread {
-                        Toast.makeText(
-                            this@MainActivity,
-                            "캡처 실패: ${exception.message}",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            }
-        )
-    }
-
-    //  회전 보정까지 포함한 변환 함수
-    private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+    //  ImageProxy → Bitmap (RGBA_8888 기준)
+    private fun imageProxyToBitmapRGBA(image: ImageProxy): Bitmap? {
         return try {
-            val rotation = image.imageInfo.rotationDegrees
-
-            val buffer: ByteBuffer = image.planes[0].buffer
+            val plane = image.planes[0]
+            val buffer: ByteBuffer = plane.buffer
             val bytes = ByteArray(buffer.remaining())
             buffer.get(bytes)
 
-            val baseBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-
-            if (rotation != 0) {
-                val matrix = Matrix().apply {
-                    postRotate(rotation.toFloat())
-                }
-                Bitmap.createBitmap(
-                    baseBitmap,
-                    0,
-                    0,
-                    baseBitmap.width,
-                    baseBitmap.height,
-                    matrix,
-                    true
-                )
-            } else {
-                baseBitmap
-            }
+            val bmp = Bitmap.createBitmap(
+                image.width,
+                image.height,
+                Bitmap.Config.ARGB_8888
+            )
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+            bmp
         } catch (e: Exception) {
             e.printStackTrace()
             null
         }
     }
 
-    private fun runDetections(bitmap: Bitmap) {
-        cameraExecutor.execute {
-            val detections = yolo.infer(bitmap)
-
-            runOnUiThread {
-                // 화면에 박스 그리기
-                overlay.setDetections(
-                    detections = detections,
-                    srcWidth = bitmap.width,
-                    srcHeight = bitmap.height,
-                    labels = labels
-                )
-
-                //  TTS로 결과 읽기
-                speakDetections(detections)
+    //  회전 보정
+    private fun rotateBitmapIfNeeded(bmp: Bitmap, rotation: Int): Bitmap {
+        if (rotation == 0) return bmp
+        return try {
+            val matrix = Matrix().apply {
+                postRotate(rotation.toFloat())
             }
+            Bitmap.createBitmap(
+                bmp, 0, 0, bmp.width, bmp.height, matrix, true
+            )
+        } catch (e: Exception) {
+            e.printStackTrace()
+            bmp
         }
     }
 
-    //  YOLO 탐지 결과를 음성으로 읽기
-    private fun speakDetections(detections: List<YoloOrt.Detection>) {
+    //  실시간 TTS — 장면이 바뀔 때만 읽기
+    private fun speakDetectionsRealtime(detections: List<YoloOrt.Detection>) {
         if (!ttsReady) return
         if (detections.isEmpty()) return
 
@@ -228,13 +211,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .entries
             .sortedByDescending { it.value }
             .map { (label, count) ->
-                if (count == 1) "1 $label" else "$count ${label}s"
+                when (label) {
+                    "사람" -> "${count}명 ${label}"   // 사람 → 명 단위
+                    else   -> "${count}개 ${label}"   // 나머지 → 개 단위
+                }
             }
 
-        val text = "Detected " + parts.joinToString(", ")
+        val text = "사물 인식 결과: " + parts.joinToString(", ")
+
+        val now = System.currentTimeMillis()
+        val currentKey = parts.joinToString("|") // 현재 장면 구분용 키
+
+        //  이전과 같고, 2초 이내면 읽지 않음
+        if (currentKey == lastSpokenLabels && now - lastSpokenTime < 2000L) {
+            return
+        }
+
+        lastSpokenLabels = currentKey
+        lastSpokenTime = now
+
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "YOLO_TTS")
     }
-
 
     override fun onDestroy() {
         super.onDestroy()
@@ -247,4 +244,3 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts?.shutdown()
     }
 }
-
